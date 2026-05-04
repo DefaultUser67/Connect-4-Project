@@ -1,0 +1,692 @@
+"""
+Connect 4 with Minimax (alpha-beta pruning), Tkinter visualization,
+multi-depth performance statistics, threaded search (responsive UI),
+and a progress bar for slow moves.
+
+- Board: 7 columns x 6 rows
+- Red = Max, Yellow = Min
+- Plays games at depths 4, 5, 6, 7 and reports per-depth + overall stats.
+"""
+
+import math
+import time
+import threading
+import tkinter as tk
+from tkinter import ttk
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+ROWS = 6
+COLS = 7
+EMPTY = 0
+RED = 1     # Max
+YELLOW = 2  # Min
+
+DEPTHS = [4, 5, 6, 7]
+
+# Show the progress bar if a move's expected/elapsed time exceeds this many seconds.
+PROGRESS_THRESHOLD_S = 0.4
+
+
+# ---------- Board helpers ----------
+
+def new_board():
+    return [[EMPTY] * COLS for _ in range(ROWS)]
+
+
+def valid_columns(board):
+    return [c for c in range(COLS) if board[0][c] == EMPTY]
+
+
+def drop_row(board, col):
+    for r in range(ROWS - 1, -1, -1):
+        if board[r][col] == EMPTY:
+            return r
+    return None
+
+
+def make_move(board, col, piece):
+    new = [row[:] for row in board]
+    r = drop_row(new, col)
+    new[r][col] = piece
+    return new, r
+
+
+def winning_move(board, piece):
+    for r in range(ROWS):
+        for c in range(COLS - 3):
+            if all(board[r][c + i] == piece for i in range(4)):
+                return True
+    for c in range(COLS):
+        for r in range(ROWS - 3):
+            if all(board[r + i][c] == piece for i in range(4)):
+                return True
+    for r in range(3, ROWS):
+        for c in range(COLS - 3):
+            if all(board[r - i][c + i] == piece for i in range(4)):
+                return True
+    for r in range(ROWS - 3):
+        for c in range(COLS - 3):
+            if all(board[r + i][c + i] == piece for i in range(4)):
+                return True
+    return False
+
+
+def is_terminal(board):
+    return (
+        winning_move(board, RED)
+        or winning_move(board, YELLOW)
+        or len(valid_columns(board)) == 0
+    )
+
+
+# ---------- Heuristic ----------
+
+def score_window(window, piece):
+    opp = YELLOW if piece == RED else RED
+    score = 0
+    if window.count(piece) == 4:
+        score += 100
+    elif window.count(piece) == 3 and window.count(EMPTY) == 1:
+        score += 5
+    elif window.count(piece) == 2 and window.count(EMPTY) == 2:
+        score += 2
+    if window.count(opp) == 3 and window.count(EMPTY) == 1:
+        score -= 4
+    return score
+
+
+def score_position(board, piece):
+    score = 0
+    center_col = [board[r][COLS // 2] for r in range(ROWS)]
+    score += center_col.count(piece) * 3
+    for r in range(ROWS):
+        row = board[r]
+        for c in range(COLS - 3):
+            score += score_window(row[c:c + 4], piece)
+    for c in range(COLS):
+        col = [board[r][c] for r in range(ROWS)]
+        for r in range(ROWS - 3):
+            score += score_window(col[r:r + 4], piece)
+    for r in range(ROWS - 3):
+        for c in range(COLS - 3):
+            window = [board[r + i][c + i] for i in range(4)]
+            score += score_window(window, piece)
+    for r in range(ROWS - 3):
+        for c in range(COLS - 3):
+            window = [board[r + 3 - i][c + i] for i in range(4)]
+            score += score_window(window, piece)
+    return score
+
+
+# ---------- Minimax with alpha-beta + node counting ----------
+
+@dataclass
+class SearchStats:
+    nodes_visited: int = 0
+    leaf_nodes: int = 0
+    pruned_branches: int = 0
+
+
+def _minimax_inner(board, depth, alpha, beta, maximizing, stats):
+    """Inner recursion. Returns (best_col, score)."""
+    stats.nodes_visited += 1
+    valid = valid_columns(board)
+    terminal = is_terminal(board)
+
+    if depth == 0 or terminal:
+        stats.leaf_nodes += 1
+        if terminal:
+            if winning_move(board, RED):
+                return (None, 10_000_000)
+            elif winning_move(board, YELLOW):
+                return (None, -10_000_000)
+            else:
+                return (None, 0)
+        return (None, score_position(board, RED))
+
+    valid_ordered = sorted(valid, key=lambda c: abs(c - COLS // 2))
+
+    if maximizing:
+        value = -math.inf
+        best_col = valid_ordered[0]
+        for col in valid_ordered:
+            child, _ = make_move(board, col, RED)
+            _, new_score = _minimax_inner(child, depth - 1, alpha, beta, False, stats)
+            if new_score > value:
+                value = new_score
+                best_col = col
+            alpha = max(alpha, value)
+            if alpha >= beta:
+                stats.pruned_branches += 1
+                break
+        return best_col, value
+    else:
+        value = math.inf
+        best_col = valid_ordered[0]
+        for col in valid_ordered:
+            child, _ = make_move(board, col, YELLOW)
+            _, new_score = _minimax_inner(child, depth - 1, alpha, beta, True, stats)
+            if new_score < value:
+                value = new_score
+                best_col = col
+            beta = min(beta, value)
+            if alpha >= beta:
+                stats.pruned_branches += 1
+                break
+        return best_col, value
+
+
+def minimax_with_progress(board, depth, maximizing, stats, progress_cb=None):
+    """
+    Top-level minimax that reports progress after each root-level branch
+    finishes. Returns (best_col, best_score).
+
+    progress_cb(branches_done, branches_total) is called on the worker
+    thread; it should be cheap and thread-safe.
+    """
+    valid = valid_columns(board)
+    if not valid:
+        return None, 0
+    valid_ordered = sorted(valid, key=lambda c: abs(c - COLS // 2))
+    total = len(valid_ordered)
+
+    alpha, beta = -math.inf, math.inf
+    if maximizing:
+        best_value = -math.inf
+        best_col = valid_ordered[0]
+        for i, col in enumerate(valid_ordered):
+            child, _ = make_move(board, col, RED)
+            _, score = _minimax_inner(child, depth - 1, alpha, beta, False, stats)
+            if score > best_value:
+                best_value = score
+                best_col = col
+            alpha = max(alpha, best_value)
+            if progress_cb:
+                progress_cb(i + 1, total)
+            if alpha >= beta:
+                stats.pruned_branches += 1
+                # Mark remaining branches as "done" so the bar finishes cleanly
+                if progress_cb:
+                    progress_cb(total, total)
+                break
+        return best_col, best_value
+    else:
+        best_value = math.inf
+        best_col = valid_ordered[0]
+        for i, col in enumerate(valid_ordered):
+            child, _ = make_move(board, col, YELLOW)
+            _, score = _minimax_inner(child, depth - 1, alpha, beta, True, stats)
+            if score < best_value:
+                best_value = score
+                best_col = col
+            beta = min(beta, best_value)
+            if progress_cb:
+                progress_cb(i + 1, total)
+            if alpha >= beta:
+                stats.pruned_branches += 1
+                if progress_cb:
+                    progress_cb(total, total)
+                break
+        return best_col, best_value
+
+
+# ---------- Per-game stats ----------
+
+@dataclass
+class MoveRecord:
+    move_num: int
+    player: int
+    column: int
+    score: int
+    time_seconds: float
+    nodes: int
+    leaves: int
+    pruned: int
+
+
+@dataclass
+class GameStats:
+    depth: int
+    moves: List[MoveRecord] = field(default_factory=list)
+    winner: Optional[int] = None
+
+    @property
+    def total_time(self):
+        return sum(m.time_seconds for m in self.moves)
+
+    @property
+    def total_nodes(self):
+        return sum(m.nodes for m in self.moves)
+
+    @property
+    def total_leaves(self):
+        return sum(m.leaves for m in self.moves)
+
+    @property
+    def total_pruned(self):
+        return sum(m.pruned for m in self.moves)
+
+    @property
+    def avg_move_time(self):
+        return self.total_time / len(self.moves) if self.moves else 0.0
+
+    @property
+    def max_move_time(self):
+        return max((m.time_seconds for m in self.moves), default=0.0)
+
+    @property
+    def winner_str(self):
+        if self.winner == RED:
+            return "Red (Max)"
+        if self.winner == YELLOW:
+            return "Yellow (Min)"
+        return "Draw"
+
+
+# ---------- Tkinter visualization ----------
+
+class Connect4GUI:
+    CELL = 70
+    PAD = 10
+    BOARD_BG = "#1f3a8a"
+    EMPTY_COLOR = "#0b1d4a"
+    RED_COLOR = "#e63946"
+    YELLOW_COLOR = "#f1c40f"
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Connect 4 — Minimax (Red ● = Max, Yellow ▲ = Min)")
+        self.root.configure(bg="#111")
+
+        width = COLS * self.CELL + 2 * self.PAD
+        height = ROWS * self.CELL + 2 * self.PAD
+
+        self.status = tk.Label(
+            root, text="Initializing...", fg="white", bg="#111",
+            font=("Helvetica", 14, "bold"), pady=8,
+        )
+        self.status.pack()
+
+        self.canvas = tk.Canvas(
+            root, width=width, height=height,
+            bg=self.BOARD_BG, highlightthickness=0,
+        )
+        self.canvas.pack(padx=10, pady=10)
+
+        # Progress bar: hidden by default, only shown for slow moves.
+        self.progress_frame = tk.Frame(root, bg="#111")
+        self.progress_label = tk.Label(
+            self.progress_frame, text="", fg="#9ad", bg="#111",
+            font=("Courier", 10),
+        )
+        self.progress_label.pack()
+        self.progress = ttk.Progressbar(
+            self.progress_frame, length=width - 20, mode="determinate",
+            maximum=100,
+        )
+        self.progress.pack(pady=(2, 4))
+        # Pack/unpack as needed; start hidden.
+        self.progress_visible = False
+
+        self.info = tk.Label(
+            root, text="", fg="#aaa", bg="#111",
+            font=("Courier", 11), pady=6, justify=tk.LEFT,
+        )
+        self.info.pack()
+
+        self.cells = {}
+        self._draw_empty_board()
+
+    def _cell_center(self, r, c):
+        x = self.PAD + c * self.CELL + self.CELL // 2
+        y = self.PAD + r * self.CELL + self.CELL // 2
+        return x, y
+
+    def _draw_empty_board(self):
+        radius = self.CELL // 2 - 6
+        for r in range(ROWS):
+            for c in range(COLS):
+                x, y = self._cell_center(r, c)
+                oid = self.canvas.create_oval(
+                    x - radius, y - radius, x + radius, y + radius,
+                    fill=self.EMPTY_COLOR, outline="",
+                )
+                self.cells[(r, c)] = oid
+
+    def render_board(self, board):
+        radius = self.CELL // 2 - 6
+        # Clear all canvas items and redraw — simpler than tracking overlays.
+        self.canvas.delete("all")
+        self.cells = {}
+        for r in range(ROWS):
+            for c in range(COLS):
+                x, y = self._cell_center(r, c)
+                piece = board[r][c]
+                if piece == RED:
+                    oid = self.canvas.create_oval(
+                        x - radius, y - radius, x + radius, y + radius,
+                        fill=self.RED_COLOR, outline="white", width=2,
+                    )
+                elif piece == YELLOW:
+                    oid = self.canvas.create_oval(
+                        x - radius, y - radius, x + radius, y + radius,
+                        fill=self.YELLOW_COLOR, outline="black", width=2,
+                    )
+                    tri = radius * 0.55
+                    self.canvas.create_polygon(
+                        x, y - tri,
+                        x - tri, y + tri * 0.7,
+                        x + tri, y + tri * 0.7,
+                        fill="black", outline="",
+                    )
+                else:
+                    oid = self.canvas.create_oval(
+                        x - radius, y - radius, x + radius, y + radius,
+                        fill=self.EMPTY_COLOR, outline="",
+                    )
+                self.cells[(r, c)] = oid
+
+    def show_progress(self, label_text=""):
+        if not self.progress_visible:
+            # Insert before the info label
+            self.progress_frame.pack(before=self.info, pady=(0, 4))
+            self.progress_visible = True
+        self.progress_label.config(text=label_text)
+        self.progress["value"] = 0
+
+    def update_progress(self, fraction, label_text=None):
+        self.progress["value"] = max(0.0, min(1.0, fraction)) * 100
+        if label_text is not None:
+            self.progress_label.config(text=label_text)
+
+    def hide_progress(self):
+        if self.progress_visible:
+            self.progress_frame.pack_forget()
+            self.progress_visible = False
+
+    def set_status(self, text):
+        self.status.config(text=text)
+
+    def set_info(self, text):
+        self.info.config(text=text)
+
+    def flash_winning_cells(self, board, piece):
+        cells = self._find_win_cells(board, piece)
+        if not cells:
+            return
+        radius = self.CELL // 2 - 6
+        for (r, c) in cells:
+            x, y = self._cell_center(r, c)
+            self.canvas.create_oval(
+                x - radius - 4, y - radius - 4,
+                x + radius + 4, y + radius + 4,
+                outline="#00ff88", width=4,
+            )
+
+    def _find_win_cells(self, board, piece):
+        for r in range(ROWS):
+            for c in range(COLS - 3):
+                if all(board[r][c + i] == piece for i in range(4)):
+                    return [(r, c + i) for i in range(4)]
+        for c in range(COLS):
+            for r in range(ROWS - 3):
+                if all(board[r + i][c] == piece for i in range(4)):
+                    return [(r + i, c) for i in range(4)]
+        for r in range(3, ROWS):
+            for c in range(COLS - 3):
+                if all(board[r - i][c + i] == piece for i in range(4)):
+                    return [(r - i, c + i) for i in range(4)]
+        for r in range(ROWS - 3):
+            for c in range(COLS - 3):
+                if all(board[r + i][c + i] == piece for i in range(4)):
+                    return [(r + i, c + i) for i in range(4)]
+        return []
+
+
+# ---------- Threaded search runner ----------
+
+class SearchRunner:
+    """
+    Runs minimax in a background thread so the Tk event loop stays responsive.
+    Communicates via thread-safe state guarded by a lock.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._done = False
+        self._result = None
+        self._branches_done = 0
+        self._branches_total = 1
+
+    def _progress_cb(self, done, total):
+        with self._lock:
+            self._branches_done = done
+            self._branches_total = total
+
+    def run(self, board, depth, maximizing, stats):
+        self._done = False
+
+        def worker():
+            try:
+                result = minimax_with_progress(
+                    board, depth, maximizing, stats, self._progress_cb
+                )
+            except Exception as e:
+                result = (None, 0)
+                print(f"Search error: {e}")
+            with self._lock:
+                self._result = result
+                self._done = True
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        return t
+
+    def snapshot(self):
+        with self._lock:
+            return self._done, self._result, self._branches_done, self._branches_total
+
+
+# ---------- Game runner ----------
+
+def play_game(gui, depth, move_delay_ms=250):
+    board = new_board()
+    gui.render_board(board)
+    gui.set_status(f"Depth {depth} — Red (Max) to move")
+    gui.set_info("")
+    gui.hide_progress()
+    gui.root.update()
+
+    stats = GameStats(depth=depth)
+    turn = RED
+    move_num = 0
+
+    while True:
+        move_num += 1
+        maximizing = (turn == RED)
+        player_name = "Red (Max)" if turn == RED else "Yellow (Min)"
+
+        gui.set_status(f"Depth {depth} — Move {move_num}: {player_name} thinking...")
+        gui.root.update()
+
+        search_stats = SearchStats()
+        runner = SearchRunner()
+        t0 = time.perf_counter()
+        runner.run(board, depth, maximizing, search_stats)
+
+        # Pump the Tk event loop while the worker thinks. Show a progress bar
+        # if the move is taking noticeably long.
+        progress_shown = False
+        while True:
+            done, result, bd, bt = runner.snapshot()
+            if done:
+                break
+            elapsed = time.perf_counter() - t0
+
+            if not progress_shown and elapsed >= PROGRESS_THRESHOLD_S:
+                gui.show_progress(
+                    f"{player_name} searching depth {depth}... "
+                    f"branch {bd}/{bt}, {elapsed:.1f}s"
+                )
+                progress_shown = True
+            elif progress_shown:
+                gui.update_progress(
+                    bd / max(1, bt),
+                    f"{player_name} searching depth {depth}... "
+                    f"branch {bd}/{bt}, {elapsed:.1f}s, "
+                    f"{search_stats.nodes_visited:,} nodes",
+                )
+
+            gui.root.update()        # keep UI responsive
+            time.sleep(0.04)         # ~25 FPS poll, light on CPU
+
+        col, score = result
+        elapsed = time.perf_counter() - t0
+
+        if progress_shown:
+            gui.update_progress(1.0, f"done in {elapsed:.2f}s")
+            gui.root.update()
+            gui.root.after(120)
+            gui.hide_progress()
+
+        board, _ = make_move(board, col, turn)
+        gui.render_board(board)
+
+        record = MoveRecord(
+            move_num=move_num, player=turn, column=col, score=score,
+            time_seconds=elapsed,
+            nodes=search_stats.nodes_visited,
+            leaves=search_stats.leaf_nodes,
+            pruned=search_stats.pruned_branches,
+        )
+        stats.moves.append(record)
+
+        gui.set_status(f"Depth {depth} — Move {move_num}: {player_name} → col {col}")
+        gui.set_info(
+            f"score (Red's view): {score:>10}   time: {elapsed:6.3f}s\n"
+            f"nodes: {search_stats.nodes_visited:>8}   "
+            f"leaves: {search_stats.leaf_nodes:>7}   "
+            f"cutoffs: {search_stats.pruned_branches:>6}"
+        )
+        gui.root.update()
+
+        if winning_move(board, turn):
+            stats.winner = turn
+            gui.flash_winning_cells(board, turn)
+            gui.set_status(f"Depth {depth} — {player_name} WINS in {move_num} moves!")
+            gui.root.update()
+            break
+        if len(valid_columns(board)) == 0:
+            stats.winner = None
+            gui.set_status(f"Depth {depth} — Draw")
+            gui.root.update()
+            break
+
+        turn = YELLOW if turn == RED else RED
+        gui.root.after(move_delay_ms)
+        gui.root.update()
+
+    # Pause briefly on the final position before next game
+    end_pause_ms = 1200
+    step = 50
+    for _ in range(end_pause_ms // step):
+        gui.root.after(step)
+        gui.root.update()
+    return stats
+
+
+# ---------- Reporting ----------
+
+def format_report(all_stats):
+    lines = []
+    lines.append("=" * 72)
+    lines.append("MINIMAX PERFORMANCE REPORT")
+    lines.append("=" * 72)
+
+    header = f"{'Depth':>5} {'Moves':>6} {'Winner':>12} {'Total(s)':>10} {'Avg(s)':>9} {'Max(s)':>8} {'Nodes':>12} {'Cutoffs':>10}"
+    lines.append(header)
+    lines.append("-" * len(header))
+    for s in all_stats:
+        lines.append(
+            f"{s.depth:>5} {len(s.moves):>6} {s.winner_str:>12} "
+            f"{s.total_time:>10.3f} {s.avg_move_time:>9.4f} {s.max_move_time:>8.3f} "
+            f"{s.total_nodes:>12,} {s.total_pruned:>10,}"
+        )
+
+    grand_time = sum(s.total_time for s in all_stats)
+    grand_nodes = sum(s.total_nodes for s in all_stats)
+    grand_moves = sum(len(s.moves) for s in all_stats)
+    lines.append("-" * len(header))
+    lines.append(
+        f"{'ALL':>5} {grand_moves:>6} {'-':>12} "
+        f"{grand_time:>10.3f} {'-':>9} {'-':>8} "
+        f"{grand_nodes:>12,} {'-':>10}"
+    )
+
+    lines.append("")
+    lines.append("Effective branching factor (nodes^(1/depth), averaged per move):")
+    for s in all_stats:
+        if not s.moves:
+            continue
+        factors = []
+        for m in s.moves:
+            if m.nodes > 1:
+                factors.append(m.nodes ** (1.0 / s.depth))
+        avg_bf = sum(factors) / len(factors) if factors else 0.0
+        lines.append(
+            f"  depth {s.depth}: avg effective b = {avg_bf:.2f} "
+            f"(raw branching factor without pruning would be ~7.00)"
+        )
+
+    lines.append("")
+    lines.append("Slowest single move per depth:")
+    for s in all_stats:
+        if not s.moves:
+            continue
+        slowest = max(s.moves, key=lambda m: m.time_seconds)
+        player = "Red" if slowest.player == RED else "Yellow"
+        lines.append(
+            f"  depth {s.depth}: move #{slowest.move_num} ({player} → col {slowest.column}) "
+            f"took {slowest.time_seconds:.3f}s, visited {slowest.nodes:,} nodes"
+        )
+
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
+
+# ---------- Main ----------
+
+def main():
+    root = tk.Tk()
+    gui = Connect4GUI(root)
+    gui.root.update()
+
+    all_stats = []
+    overall_t0 = time.perf_counter()
+
+    for depth in DEPTHS:
+        stats = play_game(gui, depth=depth, move_delay_ms=200)
+        all_stats.append(stats)
+
+    overall_elapsed = time.perf_counter() - overall_t0
+
+    report = format_report(all_stats)
+    report += f"\n\nTotal wall-clock time across all games: {overall_elapsed:.2f}s\n"
+    print(report)
+
+    summary = "All games complete — see terminal for full report.\n"
+    for s in all_stats:
+        summary += (
+            f"Depth {s.depth}: {s.winner_str} in {len(s.moves)} moves, "
+            f"{s.total_time:.2f}s total\n"
+        )
+    gui.set_status("All games complete")
+    gui.set_info(summary.rstrip())
+    gui.root.update()
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
